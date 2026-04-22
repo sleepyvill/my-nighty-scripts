@@ -47,12 +47,20 @@ def lastfm_rpc_script():
 
     SCRIPT_NAME = "LastfmRPC"
     LASTFM_URL = "https://ws.audioscrobbler.com/2.0/"
+    EMPTY = "​"  # zero-width space: passes non-empty validation, renders invisible
+    LYRICS_MIRRORS = [
+        "https://lyricsplus.binimum.org/v2/lyrics/get",
+        "https://lyricsplus.atomix.one/v2/lyrics/get",
+        "https://lyrics-plus-backend.vercel.app/v2/lyrics/get",
+        "https://lyricsplus.prjktla.my.id/v2/lyrics/get",
+    ]
 
     defaults = {
         "lastfm_username": "",
         "lastfm_api_key": "",
         "lastfm_application_id": "",
         "lastfm_update_interval": 3,
+        "lastfm_lyrics_offset": 0.0,
         "lastfm_enabled": False,
     }
     for k, v in defaults.items():
@@ -63,11 +71,16 @@ def lastfm_rpc_script():
 
     state = {
         "task": None,
+        "lyrics_task": None,
         "last_key": None,
         "start_ts": 0,
         "duration_ms": 0,
         "asset_cache": {},
         "duration_cache": {},
+        "lyrics_cache": {},
+        "lyrics": [],
+        "lyrics_key": None,
+        "lyrics_fetching": False,
         "ui": {},
     }
 
@@ -221,6 +234,156 @@ def lastfm_rpc_script():
             log(f"Unexpected external-assets response: {e}", "ERROR")
         return None
 
+    async def fetch_lyrics(artist, title, duration_s):
+        if not artist or not title:
+            return None
+        params = {
+            "artist": artist,
+            "title": title,
+            "duration": int(duration_s) if duration_s else 0,
+            "source": "apple,lyricsplus,musixmatch,spotify",
+        }
+        for url in LYRICS_MIRRORS:
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(url, params=params, timeout=10) as resp:
+                        if resp.status == 200:
+                            return await resp.json()
+            except Exception:
+                continue
+        return None
+
+    def parse_lyrics(data):
+        if not data or not isinstance(data, dict):
+            return []
+        raw = data.get("lyrics")
+        if not raw or not isinstance(raw, list):
+            return []
+        parsed = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            content = entry.get("text") or entry.get("words") or entry.get("line") or ""
+            if isinstance(content, list):
+                content = "".join(
+                    str(w.get("word") or w.get("w") or w.get("text") or "")
+                    for w in content
+                    if isinstance(w, dict)
+                )
+            try:
+                time_ms = int(entry.get("time", 0) or 0)
+            except (TypeError, ValueError):
+                time_ms = 0
+            text = str(content).strip()
+            parsed.append({"time": time_ms, "text": text})
+        parsed.sort(key=lambda x: x["time"])
+        return parsed
+
+    async def refresh_lyrics_for(track, duration_ms):
+        if not track:
+            state["lyrics"] = []
+            state["lyrics_key"] = None
+            return
+        key = f"{track['artist']}|{track['name']}"
+        cached = state["lyrics_cache"].get(key)
+        if cached is not None:
+            state["lyrics"] = cached
+            state["lyrics_key"] = key
+            return
+        state["lyrics_fetching"] = True
+        try:
+            _set_lyrics_placeholder("fetching lyrics…")
+            data = await fetch_lyrics(
+                track["artist"], track["name"], (duration_ms or 0) // 1000
+            )
+            lines = parse_lyrics(data)
+            state["lyrics_cache"][key] = lines
+            state["lyrics"] = lines
+            state["lyrics_key"] = key
+            if not lines:
+                _set_lyrics_placeholder("no synced lyrics found")
+        except Exception as e:
+            log(f"Lyrics fetch error: {e}", "ERROR")
+            state["lyrics"] = []
+            state["lyrics_key"] = key
+            _set_lyrics_placeholder("lyrics unavailable")
+        finally:
+            state["lyrics_fetching"] = False
+
+    def _set_lyrics_placeholder(msg):
+        ui = state["ui"]
+        if not ui.get("lyric_current"):
+            return
+        ui["lyric_prev2"].content = EMPTY
+        ui["lyric_prev"].content = EMPTY
+        ui["lyric_current"].content = msg or "—"
+        ui["lyric_next"].content = EMPTY
+        ui["lyric_next2"].content = EMPTY
+
+    def _find_lyric_index(lines, pos_ms):
+        lo, hi = 0, len(lines) - 1
+        idx = -1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if lines[mid]["time"] <= pos_ms:
+                idx = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return idx
+
+    def _render_lyrics():
+        ui = state["ui"]
+        if not ui.get("lyric_current"):
+            return
+
+        lines = state["lyrics"]
+        if not lines:
+            if not state["lyrics_fetching"] and not state["last_key"]:
+                _set_lyrics_placeholder("—")
+            return
+
+        if not state["start_ts"]:
+            _set_lyrics_placeholder("—")
+            return
+
+        try:
+            offset = float(getConfigData().get("lastfm_lyrics_offset", 0) or 0)
+        except (TypeError, ValueError):
+            offset = 0.0
+        pos_ms = int((time.time() - state["start_ts"] + offset) * 1000)
+
+        idx = _find_lyric_index(lines, pos_ms)
+
+        def _at(i):
+            if 0 <= i < len(lines):
+                return lines[i]["text"] or "♪"
+            return EMPTY
+
+        if idx < 0:
+            ui["lyric_prev2"].content = EMPTY
+            ui["lyric_prev"].content = EMPTY
+            ui["lyric_current"].content = "♪"
+            ui["lyric_next"].content = _at(0)
+            ui["lyric_next2"].content = _at(1)
+        else:
+            ui["lyric_prev2"].content = _at(idx - 2)
+            ui["lyric_prev"].content = _at(idx - 1)
+            ui["lyric_current"].content = _at(idx) or "♪"
+            ui["lyric_next"].content = _at(idx + 1)
+            ui["lyric_next2"].content = _at(idx + 2)
+
+    async def lyrics_ticker():
+        try:
+            while getConfigData().get("lastfm_enabled"):
+                try:
+                    _render_lyrics()
+                except Exception as e:
+                    log(f"Lyrics ticker error: {e}", "ERROR")
+                await asyncio.sleep(0.25)
+        except asyncio.CancelledError:
+            pass
+
     async def apply_presence(track, start_ts=0, duration_ms=0, large_image_key=None):
         try:
             if track is None:
@@ -288,7 +451,16 @@ def lastfm_rpc_script():
                     key = f"{track['name']}|{track['artist']}" if track else None
                     if key != state["last_key"]:
                         if track:
-                            state["start_ts"] = time.time()
+                            try:
+                                poll_iv = max(
+                                    MIN_INTERVAL,
+                                    int(getConfigData().get("lastfm_update_interval", 3)),
+                                )
+                            except (TypeError, ValueError):
+                                poll_iv = 3
+                            # Compensate for scrobble delay (~1.5s) + avg poll lag
+                            estimated_lag = (poll_iv / 2.0) + 1.5
+                            state["start_ts"] = time.time() - estimated_lag
                             state["duration_ms"] = await fetch_track_duration(track)
                             proxied = await proxy_external_image(track["image"])
                             await apply_presence(
@@ -296,6 +468,11 @@ def lastfm_rpc_script():
                                 start_ts=state["start_ts"],
                                 duration_ms=state["duration_ms"],
                                 large_image_key=proxied,
+                            )
+                            state["lyrics"] = []
+                            state["lyrics_key"] = None
+                            asyncio.create_task(
+                                refresh_lyrics_for(track, state["duration_ms"])
                             )
                             dur_str = (
                                 f" ({state['duration_ms'] // 1000}s)"
@@ -308,7 +485,10 @@ def lastfm_rpc_script():
                         else:
                             state["start_ts"] = 0
                             state["duration_ms"] = 0
+                            state["lyrics"] = []
+                            state["lyrics_key"] = None
                             await apply_presence(None)
+                            _set_lyrics_placeholder("—")
                             log("Nothing playing; presence cleared.", "INFO")
                         state["last_key"] = key
                     _sync_ui(track)
@@ -340,6 +520,8 @@ def lastfm_rpc_script():
             return False
         updateConfigData("lastfm_enabled", True)
         state["task"] = asyncio.create_task(presence_loop())
+        if not (state["lyrics_task"] and not state["lyrics_task"].done()):
+            state["lyrics_task"] = asyncio.create_task(lyrics_ticker())
         return True
 
     def stop_loop():
@@ -348,6 +530,13 @@ def lastfm_rpc_script():
         if task and not task.done():
             task.cancel()
         state["task"] = None
+        ltask = state["lyrics_task"]
+        if ltask and not ltask.done():
+            ltask.cancel()
+        state["lyrics_task"] = None
+        state["lyrics"] = []
+        state["lyrics_key"] = None
+        _set_lyrics_placeholder("—")
 
     @bot.command(
         name="lastfm",
@@ -469,7 +658,7 @@ def lastfm_rpc_script():
         )
         cfg_card.create_ui_element(
             UI.Text,
-            content="Get an API key at https://www.last.fm/api/account/create — only the key is needed.",
+            content="Get an API key at https://www.last.fm/api/account/create — only the key is needed.\nLyrics are so bad rn since it's impossible to sync",
             size="sm",
         )
 
@@ -527,6 +716,56 @@ def lastfm_rpc_script():
                 pass
         interval_input.onInput = _on_interval
 
+        offset_input = cfg_card.create_ui_element(
+            UI.Input,
+            label="Lyrics offset (seconds, can be negative)",
+            placeholder="0",
+            value=str(getConfigData().get("lastfm_lyrics_offset", 0)),
+            description="Positive = push lyrics forward (fix lag). Negative = hold back.",
+            full_width=True,
+        )
+        def _on_offset(v):
+            try:
+                updateConfigData("lastfm_lyrics_offset", float(v))
+            except (TypeError, ValueError):
+                pass
+        offset_input.onInput = _on_offset
+
+        nudge_group = cfg_card.create_group(type="columns", gap=2)
+        minus_btn = nudge_group.create_ui_element(
+            UI.Button, label="-0.5s", variant="bordered", size="sm"
+        )
+        minus2_btn = nudge_group.create_ui_element(
+            UI.Button, label="-2s", variant="bordered", size="sm"
+        )
+        reset_btn = nudge_group.create_ui_element(
+            UI.Button, label="Reset", variant="flat", size="sm"
+        )
+        plus2_btn = nudge_group.create_ui_element(
+            UI.Button, label="+2s", variant="bordered", size="sm"
+        )
+        plus_btn = nudge_group.create_ui_element(
+            UI.Button, label="+0.5s", variant="bordered", size="sm"
+        )
+
+        def _nudge(delta):
+            try:
+                cur = float(getConfigData().get("lastfm_lyrics_offset", 0) or 0)
+            except (TypeError, ValueError):
+                cur = 0.0
+            new_val = round(cur + delta, 2)
+            updateConfigData("lastfm_lyrics_offset", new_val)
+            offset_input.value = str(new_val)
+
+        minus_btn.onClick = lambda: _nudge(-0.5)
+        minus2_btn.onClick = lambda: _nudge(-2.0)
+        plus_btn.onClick = lambda: _nudge(0.5)
+        plus2_btn.onClick = lambda: _nudge(2.0)
+        def _reset_offset():
+            updateConfigData("lastfm_lyrics_offset", 0.0)
+            offset_input.value = "0.0"
+        reset_btn.onClick = _reset_offset
+
         ctrl_card = container.create_card(gap=4)
         ctrl_card.create_ui_element(UI.Text, content="Controls", size="lg", weight="bold")
         status_text = ctrl_card.create_ui_element(
@@ -574,7 +813,48 @@ def lastfm_rpc_script():
                 stop_btn.loading = False
         stop_btn.onClick = _on_stop
 
+        lyrics_card = container.create_card(
+            gap=3,
+            vertical_align="center",
+            horizontal_align="center",
+        )
+        lyrics_card.create_ui_element(
+            UI.Text,
+            content="Lyrics",
+            size="lg",
+            weight="bold",
+            align="center",
+            color="#888888",
+        )
+        lyric_prev2 = lyrics_card.create_ui_element(
+            UI.Text, content=EMPTY, size="sm", color="#444444", align="center"
+        )
+        lyric_prev = lyrics_card.create_ui_element(
+            UI.Text, content=EMPTY, size="base", color="#6b6b6b", align="center"
+        )
+        lyric_current = lyrics_card.create_ui_element(
+            UI.Text,
+            content="—",
+            size="2xl",
+            weight="bold",
+            color="#FFFFFF",
+            align="center",
+        )
+        lyric_next = lyrics_card.create_ui_element(
+            UI.Text, content=EMPTY, size="base", color="#6b6b6b", align="center"
+        )
+        lyric_next2 = lyrics_card.create_ui_element(
+            UI.Text, content=EMPTY, size="sm", color="#444444", align="center"
+        )
+
+        state["ui"]["lyric_prev2"] = lyric_prev2
+        state["ui"]["lyric_prev"] = lyric_prev
+        state["ui"]["lyric_current"] = lyric_current
+        state["ui"]["lyric_next"] = lyric_next
+        state["ui"]["lyric_next2"] = lyric_next2
+
         _sync_ui(None)
+        _set_lyrics_placeholder("—")
         tab.render()
     except Exception as e:
         log(f"Failed to build UI tab: {e}", "ERROR")
